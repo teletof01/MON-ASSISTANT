@@ -1,0 +1,323 @@
+name: Firmware C3 Mini
+on:
+  workflow_dispatch:
+    inputs:
+      ecran:
+        description: "Taille de l'ecran OLED (pouces)"
+        type: choice
+        options: ["0.96", "1.3"]
+        default: "0.96"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Recuperer Xiaozhi
+        run: |
+          git init -q xz && cd xz
+          git fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 1fd830add132c9778658314689f59aef453a0b4e
+          git checkout -q FETCH_HEAD
+      - name: Ajouter votre carte
+        working-directory: xz
+        shell: bash
+        env:
+          ECRAN: ${{ inputs.ecran }}
+        run: |
+          mkdir -p main/boards/c3-mini-perso
+          cat > main/boards/c3-mini-perso/c3_mini_perso_board.cc <<'FIN_FICHIER'
+          #include "wifi_board.h"
+          #include "codecs/no_audio_codec.h"
+          #include "application.h"
+          #include "button.h"
+          #include "config.h"
+          #include "perso_display.h"
+          
+          #include <driver/i2c_master.h>
+          #include <esp_lcd_panel_ops.h>
+          #include <esp_lcd_panel_vendor.h>
+          #ifdef SH1106
+          #include <esp_lcd_panel_sh1106.h>
+          #endif
+          
+          class C3MiniPersoBoard : public WifiBoard {
+          private:
+              i2c_master_bus_handle_t i2c_bus_ = nullptr;
+              esp_lcd_panel_io_handle_t panel_io_ = nullptr;
+              esp_lcd_panel_handle_t panel_ = nullptr;
+              Display* display_ = nullptr;
+              Button boot_button_;
+          
+              void InitializeDisplay() {
+                  i2c_master_bus_config_t bus = {};
+                  bus.i2c_port = I2C_NUM_0;
+                  bus.sda_io_num = DISPLAY_SDA_PIN;
+                  bus.scl_io_num = DISPLAY_SCL_PIN;
+                  bus.clk_source = I2C_CLK_SRC_DEFAULT;
+                  bus.glitch_ignore_cnt = 7;
+                  bus.flags.enable_internal_pullup = 1;
+                  ESP_ERROR_CHECK(i2c_new_master_bus(&bus, &i2c_bus_));
+          
+                  esp_lcd_panel_io_i2c_config_t io = {};
+                  io.dev_addr = 0x3C;
+                  io.scl_speed_hz = 400 * 1000;
+                  io.control_phase_bytes = 1;
+                  io.dc_bit_offset = 6;
+                  io.lcd_cmd_bits = 8;
+                  io.lcd_param_bits = 8;
+                  ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &io, &panel_io_));
+          
+                  esp_lcd_panel_dev_config_t dev = {};
+                  dev.reset_gpio_num = GPIO_NUM_NC;
+                  dev.bits_per_pixel = 1;
+                  esp_lcd_panel_ssd1306_config_t ssd1306 = {};
+                  ssd1306.height = DISPLAY_HEIGHT;
+                  dev.vendor_config = &ssd1306;
+          #ifdef SH1106
+                  ESP_ERROR_CHECK(esp_lcd_new_panel_sh1106(panel_io_, &dev, &panel_));
+          #else
+                  ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io_, &dev, &panel_));
+          #endif
+                  ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
+                  if (esp_lcd_panel_init(panel_) != ESP_OK) {
+                      display_ = new NoDisplay();
+                      return;
+                  }
+                  ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
+                  ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
+                  display_ = new PersoDisplay(panel_io_, panel_);
+              }
+          
+          public:
+              C3MiniPersoBoard() : boot_button_(BOOT_BUTTON_GPIO) {
+                  InitializeDisplay();
+                  boot_button_.OnClick([this]() {
+                      auto& app = Application::GetInstance();
+                      if (app.GetDeviceState() == kDeviceStateStarting) {
+                          EnterWifiConfigMode();
+                          return;
+                      }
+                      app.ToggleChatState();
+                  });
+              }
+          
+              AudioCodec* GetAudioCodec() override {
+                  static NoAudioCodecDuplex codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+                      AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
+                  return &codec;
+              }
+          
+              Display* GetDisplay() override { return display_; }
+          };
+          
+          DECLARE_BOARD(C3MiniPersoBoard);
+          FIN_FICHIER
+          cat > main/boards/c3-mini-perso/config.h <<'FIN_FICHIER'
+          #ifndef _BOARD_CONFIG_H_
+          #define _BOARD_CONFIG_H_
+          
+          #include <driver/gpio.h>
+          #include <hal/adc_types.h>
+          
+          // Micro et ampli partagent l'horloge : meme frequence dans les deux sens
+          #define AUDIO_INPUT_SAMPLE_RATE  24000
+          #define AUDIO_OUTPUT_SAMPLE_RATE 24000
+          
+          #define AUDIO_I2S_GPIO_WS   GPIO_NUM_1
+          #define AUDIO_I2S_GPIO_BCLK GPIO_NUM_2
+          #define AUDIO_I2S_GPIO_DOUT GPIO_NUM_3   // vers DIN de l'ampli
+          #define AUDIO_I2S_GPIO_DIN  GPIO_NUM_8   // depuis SD du micro
+          
+          #define BOOT_BUTTON_GPIO GPIO_NUM_9
+          
+          #define DISPLAY_SDA_PIN  GPIO_NUM_21
+          #define DISPLAY_SCL_PIN  GPIO_NUM_20
+          #define DISPLAY_WIDTH    128
+          #define DISPLAY_HEIGHT   64
+          #define DISPLAY_MIRROR_X true
+          #define DISPLAY_MIRROR_Y true
+          #if CONFIG_OLED_SH1106_128X64
+          #define SH1106
+          #endif
+          
+          // Pont diviseur : batterie+ -- 100k -- GPIO0 -- 100k -- GND
+          #define BATTERY_ADC_CHANNEL ADC_CHANNEL_0   // GPIO0
+          #define BATTERY_DIVIDER     2.0f
+          
+          #endif
+          FIN_FICHIER
+          cat > main/boards/c3-mini-perso/config.json <<'FIN_FICHIER'
+          {
+              "type": "c3-mini-perso",
+              "target": "esp32c3",
+              "builds": [
+                  {
+                      "name": "c3-mini-perso",
+                      "sdkconfig_append": [
+                          "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y",
+                          "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/4m.csv\"",
+                          "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"
+                      ]
+                  }
+              ]
+          }
+          FIN_FICHIER
+          cat > main/boards/c3-mini-perso/perso_display.h <<'FIN_FICHIER'
+          #pragma once
+          
+          #include "application.h"
+          #include "config.h"
+          #include "display/oled_display.h"
+          #include "lvgl_theme.h"
+          
+          #include <esp_adc/adc_cali.h>
+          #include <esp_adc/adc_cali_scheme.h>
+          #include <esp_adc/adc_oneshot.h>
+          
+          #include <cstdio>
+          #include <ctime>
+          
+          // Ecran d'origine + tension de la batterie (toujours) + date en francais (en veille)
+          class PersoDisplay : public OledDisplay {
+          public:
+              PersoDisplay(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel)
+                  : OledDisplay(io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y) {
+                  InitializeAdc();
+              }
+          
+              void SetupUI() override {
+                  OledDisplay::SetupUI();
+                  DisplayLockGuard lock(this);
+                  auto font = static_cast<LvglTheme*>(current_theme_)->text_font()->font();
+          
+                  voltage_label_ = lv_label_create(lv_layer_top());
+                  lv_obj_set_style_text_font(voltage_label_, font, 0);
+                  lv_obj_set_style_text_color(voltage_label_, lv_color_black(), 0);
+                  lv_label_set_text(voltage_label_, "-- V");
+                  lv_obj_align(voltage_label_, LV_ALIGN_BOTTOM_RIGHT, -1, 0);
+          
+                  date_label_ = lv_label_create(lv_layer_top());
+                  lv_obj_set_style_text_font(date_label_, font, 0);
+                  lv_obj_set_style_text_color(date_label_, lv_color_black(), 0);
+                  lv_obj_set_width(date_label_, DISPLAY_WIDTH - 32);
+                  lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
+                  lv_label_set_text(date_label_, "");
+                  lv_obj_align(date_label_, LV_ALIGN_TOP_RIGHT, 0, 28);
+              }
+          
+              void SetChatMessage(const char* role, const char* content) override {
+                  has_message_ = content != nullptr && content[0] != '\0';
+                  if (has_message_) HideDate();
+                  OledDisplay::SetChatMessage(role, content);
+              }
+          
+              void RemoveChatMessage(const char* role, const char* content) override {
+                  OledDisplay::RemoveChatMessage(role, content);
+                  has_message_ = false;
+              }
+          
+              void ClearChatMessages() override {
+                  has_message_ = false;
+                  OledDisplay::ClearChatMessages();
+              }
+          
+              // Appelee chaque seconde par l'application
+              void UpdateStatusBar(bool update_all = false) override {
+                  OledDisplay::UpdateStatusBar(update_all);
+          
+                  float volts = ReadBatteryVolts();
+                  DisplayLockGuard lock(this);
+                  if (voltage_label_ == nullptr) return;
+          
+                  char text[24] = "-- V";   // rien de branche
+                  if (volts > 2.5f) {
+                      int cv = static_cast<int>(volts * 100 + 0.5f);
+                      snprintf(text, sizeof(text), "%d,%02d V", cv / 100, cv % 100);
+                  }
+                  lv_label_set_text(voltage_label_, text);
+          
+                  text[0] = '\0';
+                  time_t now = time(nullptr);
+                  struct tm t;
+                  localtime_r(&now, &t);
+                  if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+                      !has_message_ && t.tm_year >= 2025 - 1900) {
+                      static const char* const days[] = {"Dim.", "Lun.", "Mar.", "Mer.", "Jeu.", "Ven.", "Sam."};
+                      static const char* const months[] = {"janv.", "févr.", "mars", "avr.", "mai", "juin",
+                                                           "juil.", "août", "sept.", "oct.", "nov.", "déc."};
+                      snprintf(text, sizeof(text), "%s %d%s %s", days[t.tm_wday], t.tm_mday,
+                               t.tm_mday == 1 ? "er" : "", months[t.tm_mon]);
+                  }
+                  lv_label_set_text(date_label_, text);
+              }
+          
+          private:
+              lv_obj_t* voltage_label_ = nullptr;
+              lv_obj_t* date_label_ = nullptr;
+              bool has_message_ = false;
+              adc_oneshot_unit_handle_t adc_ = nullptr;
+              adc_cali_handle_t cali_ = nullptr;
+          
+              void HideDate() {
+                  DisplayLockGuard lock(this);
+                  if (date_label_ != nullptr) lv_label_set_text(date_label_, "");
+              }
+          
+              void InitializeAdc() {
+                  adc_oneshot_unit_init_cfg_t unit = {};
+                  unit.unit_id = ADC_UNIT_1;
+                  ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit, &adc_));
+          
+                  adc_oneshot_chan_cfg_t channel = {};
+                  channel.atten = ADC_ATTEN_DB_12;
+                  channel.bitwidth = ADC_BITWIDTH_DEFAULT;
+                  ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_, BATTERY_ADC_CHANNEL, &channel));
+          
+                  adc_cali_curve_fitting_config_t cali = {};
+                  cali.unit_id = ADC_UNIT_1;
+                  cali.chan = BATTERY_ADC_CHANNEL;
+                  cali.atten = ADC_ATTEN_DB_12;
+                  cali.bitwidth = ADC_BITWIDTH_DEFAULT;
+                  ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&cali, &cali_));
+              }
+          
+              float ReadBatteryVolts() {
+                  int sum = 0, count = 0;
+                  for (int i = 0; i < 16; i++) {
+                      int raw = 0, mv = 0;
+                      if (adc_oneshot_read(adc_, BATTERY_ADC_CHANNEL, &raw) == ESP_OK &&
+                          adc_cali_raw_to_voltage(cali_, raw, &mv) == ESP_OK) {
+                          sum += mv;
+                          count++;
+                      }
+                  }
+                  return count ? sum * BATTERY_DIVIDER / (count * 1000.0f) : 0.0f;
+              }
+          };
+          FIN_FICHIER
+          cat > patch.py <<'FIN_FICHIER'
+          import pathlib
+          def insert(path, before, text):
+              p = pathlib.Path(path); s = p.read_text(encoding="utf-8")
+              assert s.count(before) == 1, (path, before)
+              p.write_text(s.replace(before, text + before), encoding="utf-8")
+          insert("main/CMakeLists.txt", "elseif(CONFIG_BOARD_TYPE_XMINI_C3)\n",
+              'elseif(CONFIG_BOARD_TYPE_C3_MINI_PERSO)\n    set(BOARD_DIR "c3-mini-perso")\n'
+              '    set(BUILTIN_TEXT_FONT font_noto_sans_basic_14_1)\n    set(BUILTIN_ICON_FONT font_material_symbols_14_1)\n')
+          insert("main/Kconfig.projbuild", "    config BOARD_TYPE_ESP_HI\n",
+              '    config BOARD_TYPE_C3_MINI_PERSO\n        bool "C3 Mini Perso"\n        depends on IDF_TARGET_ESP32C3\n')
+          FIN_FICHIER
+          python3 patch.py
+          if [ "$ECRAN" = "1.3" ]; then OLED=CONFIG_OLED_SH1106_128X64=y; else OLED=CONFIG_OLED_SSD1306_128X64=y; fi
+          sed -i "s/\"CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y\"/&, \"$OLED\"/" main/boards/c3-mini-perso/config.json
+      - name: Compiler
+        working-directory: xz
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py c3-mini-perso --name c3-mini-perso --language fr-FR --wake-word hiesp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-c3-mini
+          path: xz/build/merged-binary.bin
+          if-no-files-found: error
